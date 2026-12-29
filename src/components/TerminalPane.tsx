@@ -1,3 +1,5 @@
+import { attachMacIme } from "../features/shell/macIme";
+import { createTerminalInputQueue } from "../features/shell/terminalInput";
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { Channel } from "@tauri-apps/api/core";
 import { FitAddon } from "@xterm/addon-fit";
@@ -136,6 +138,7 @@ function TerminalPaneBase({
   const themeRef = useRef(theme);
   const requestFitRef = useRef<(() => void) | null>(null);
   const sessionRef = useRef<string | null>(tab.sessionId);
+  const inputQueueRef = useRef<ReturnType<typeof createTerminalInputQueue> | null>(null);
   const closedSessionRef = useRef<string | null>(null);
   const readySessionRef = useRef<string | null>(null);
   // Decoded output per session; survives re-attaching, so nothing repeats.
@@ -183,7 +186,17 @@ function TerminalPaneBase({
   );
 
   useEffect(() => {
-    sessionRef.current = tab.sessionId;
+    const sessionId = tab.sessionId;
+    sessionRef.current = sessionId;
+    if (isTauri && sessionId) {
+      inputQueueRef.current = createTerminalInputQueue(
+        (data) => command("terminal_input", { sessionId, data }),
+        (error) => {
+          setNotice(String(error));
+          if (terminalRef.current) terminalRef.current.options.disableStdin = true;
+        },
+      );
+    }
     commandDraftRef.current = "";
     sensitiveInputRef.current = false;
     closeHistorySuggest();
@@ -195,6 +208,10 @@ function TerminalPaneBase({
       closedSessionRef.current = null;
     }
     window.setTimeout(reportTerminalSize, 0);
+    return () => {
+      inputQueueRef.current?.stop();
+      inputQueueRef.current = null;
+    };
   }, [tab.sessionId]);
 
   function markReady(sessionId: string) {
@@ -266,6 +283,7 @@ function TerminalPaneBase({
   function showClosed(sessionId: string, reason: string) {
     if (closedSessionRef.current === sessionId) return;
     closedSessionRef.current = sessionId;
+    inputQueueRef.current?.stop();
     if (terminalRef.current) terminalRef.current.options.disableStdin = true;
     terminalRef.current?.writeln(`\r\n[iShell] ${reason}`);
     setNotice(reason);
@@ -520,10 +538,7 @@ function TerminalPaneBase({
     if (broadcast && broadcastingRef.current) onBroadcastInputRef.current?.(tab.id, data);
     updateCommandDraft(data);
     if (isTauri && currentSession) {
-      command("terminal_input", { sessionId: currentSession, data }).catch((error) => {
-        setNotice(String(error));
-        if (terminalRef.current) terminalRef.current.options.disableStdin = true;
-      });
+      void inputQueueRef.current?.send(data);
     } else if (!isTauri) {
       // Browser demo: echo locally and fake a prompt after every Enter.
       terminalRef.current?.write(data.replace(/\r/g, "\r\n$ "));
@@ -643,6 +658,9 @@ function TerminalPaneBase({
       void pasteClipboard();
     };
     container.addEventListener("paste", onPaste, true);
+    const detachIme = isMacPlatform && terminal.textarea
+      ? attachMacIme(container, terminal.textarea, (text) => terminal.input(text, true))
+      : undefined;
 
     terminal.attachCustomKeyEventHandler((event) => {
       if (isTauri && !isLocalServerId(tab.serverId) && isTerminalPasteShortcut(event, isWindowsPlatform)) {
@@ -799,6 +817,7 @@ function TerminalPaneBase({
 
     return () => {
       disposed = true;
+      detachIme?.();
       container.removeEventListener("paste", onPaste, true);
       requestFitRef.current = null;
       cancelAnimationFrame(fitFrame);
